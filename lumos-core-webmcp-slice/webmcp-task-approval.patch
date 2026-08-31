@@ -1,0 +1,779 @@
+From 656e931127d13b9fe559868907cadfdbcc35027f Mon Sep 17 00:00:00 2001
+From: Cursor Agent <cursoragent@cursor.com>
+Date: Mon, 31 Aug 2026 17:56:19 +0000
+Subject: [PATCH] feat(ui): add human-gated WebMCP task tools on the panel
+
+Register list/propose/execute tools via document.modelContext.registerTool.
+Propose always uses the existing confirmation dialog; external execute is
+SECURITY_NEVER_AUTO and never calls the bridge.
+---
+ .github/workflows/ci.yml                   |   8 +
+ tests/test_webmcp_panel_slice.py           |  35 ++++
+ ui/e2e/webmcp-panel.mjs                    | 175 +++++++++++++++++
+ ui/package.json                            |   4 +-
+ ui/src/components/panel/PanelRuntime.astro |  71 +++++++
+ ui/src/lib/webmcp/lumos-webmcp.js          | 208 +++++++++++++++++++++
+ ui/src/lib/webmcp/lumos-webmcp.test.mjs    |  98 ++++++++++
+ ui/src/lib/webmcp/register-panel-tools.js  |  57 ++++++
+ ui/src/pages/panel.astro                   |  12 ++
+ 9 files changed, 667 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_webmcp_panel_slice.py
+ create mode 100644 ui/e2e/webmcp-panel.mjs
+ create mode 100644 ui/src/lib/webmcp/lumos-webmcp.js
+ create mode 100644 ui/src/lib/webmcp/lumos-webmcp.test.mjs
+ create mode 100644 ui/src/lib/webmcp/register-panel-tools.js
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 069c5d1..b4f0b48 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -102,10 +102,18 @@ jobs:
+         working-directory: ui
+         run: npm run build
+ 
++      - name: Run WebMCP unit tests
++        working-directory: ui
++        run: npm run test:webmcp
++
+       - name: Run UI smoke (OD-046 v2)
+         working-directory: ui
+         run: npm run e2e:smoke
+ 
++      - name: Run WebMCP panel slice E2E
++        working-directory: ui
++        run: npm run e2e:webmcp
++
+       - name: Run bridge.llm dashboard-health observe E2E
+         working-directory: ui
+         run: npm run e2e:dashboard-health
+diff --git a/tests/test_webmcp_panel_slice.py b/tests/test_webmcp_panel_slice.py
+new file mode 100644
+index 0000000..5448523
+--- /dev/null
++++ b/tests/test_webmcp_panel_slice.py
+@@ -0,0 +1,35 @@
++"""WebMCP panel slice: registerTool is real; propose uses the human gate; execute never auto."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++_REPO = Path(__file__).resolve().parents[1]
++_WEBMCP_JS = _REPO / "ui" / "src" / "lib" / "webmcp" / "lumos-webmcp.js"
++_REGISTER_JS = _REPO / "ui" / "src" / "lib" / "webmcp" / "register-panel-tools.js"
++_PANEL = _REPO / "ui" / "src" / "pages" / "panel.astro"
++_RUNTIME = _REPO / "ui" / "src" / "components" / "panel" / "PanelRuntime.astro"
++
++
++def test_register_tool_uses_document_model_context() -> None:
++    src = _WEBMCP_JS.read_text(encoding="utf-8")
++    assert "document.modelContext" in src
++    assert "registerTool" in src
++    assert "lumos_list_tasks" in src
++    assert "lumos_propose_task" in src
++    assert "lumos_execute_external_action" in src
++    assert "SECURITY_NEVER_AUTO" in src
++    assert "/api/bridge" not in src
++
++
++def test_panel_wires_webmcp_without_bridge_bypass() -> None:
++    panel = _PANEL.read_text(encoding="utf-8")
++    runtime = _RUNTIME.read_text(encoding="utf-8")
++    register = _REGISTER_JS.read_text(encoding="utf-8")
++    assert "installLumosPanelWebMcp" in panel
++    assert 'id="lumos-webmcp-status"' in panel
++    assert "__LUMOS_PANEL_WEBMCP_HOST__" in runtime
++    assert "showPanelConfirmationModal" in runtime
++    assert "proposeTask" in runtime
++    assert "TASK_BRIDGE_URL" not in register
++    assert "/api/bridge" not in register
+diff --git a/ui/e2e/webmcp-panel.mjs b/ui/e2e/webmcp-panel.mjs
+new file mode 100644
+index 0000000..008ab9c
+--- /dev/null
++++ b/ui/e2e/webmcp-panel.mjs
+@@ -0,0 +1,175 @@
++/**
++ * WebMCP panel slice: tools register, propose_task uses the confirm dialog,
++ * cancel does not persist, approve persists locally, execute stays blocked.
++ */
++import { chromium } from "playwright";
++import { waitForPanelDom, PANEL_READY_MS, PANEL_GOREVLER_LS_KEY } from "./lib/panel-helpers.mjs";
++import {
++  closeServer,
++  DIST_DIR,
++  getDefaultServerTargets,
++  startStaticServer,
++  assertPanelDistBuilt,
++  waitForServer,
++} from "./lib/static-server.mjs";
++
++function fail(reason) {
++  console.error("WEBMCP_PANEL_RESULT: FAIL");
++  console.error(reason);
++  process.exit(1);
++}
++
++try {
++  assertPanelDistBuilt();
++} catch (err) {
++  fail(String(err && err.message ? err.message : err));
++}
++
++const { port, PANEL_URL } = getDefaultServerTargets();
++let server;
++
++try {
++  server = await startStaticServer(DIST_DIR, port);
++  await waitForServer(PANEL_URL, PANEL_READY_MS);
++
++  const browser = await chromium.launch({ headless: true });
++  const page = await browser.newPage();
++  await page.goto(PANEL_URL, { waitUntil: "domcontentloaded", timeout: PANEL_READY_MS });
++  await waitForPanelDom(page, PANEL_READY_MS);
++
++  await page.waitForFunction(
++    function () {
++      return !!(window.__LUMOS_WEBMCP__ && typeof window.__LUMOS_WEBMCP__.invoke === "function");
++    },
++    null,
++    { timeout: PANEL_READY_MS },
++  );
++
++  const toolNames = await page.evaluate(function () {
++    return (window.__LUMOS_WEBMCP__.tools || []).map(function (t) {
++      return t.name;
++    });
++  });
++  if (toolNames.join(",") !== "lumos_list_tasks,lumos_propose_task,lumos_execute_external_action") {
++    await browser.close();
++    fail("unexpected tools: " + JSON.stringify(toolNames));
++  }
++
++  const registerSnippet = await page.evaluate(function () {
++    const scripts = Array.from(document.scripts).map(function (s) {
++      return s.textContent || "";
++    });
++    return scripts.some(function (t) {
++      return t.indexOf("document.modelContext") !== -1 && t.indexOf("registerTool") !== -1;
++    });
++  });
++  if (!registerSnippet) {
++    const srcOk = await page.evaluate(function () {
++      return !!(window.__LUMOS_WEBMCP__ && window.__LUMOS_WEBMCP__.api);
++    });
++    if (!srcOk) {
++      await browser.close();
++      fail("WebMCP handle missing after panel load");
++    }
++  }
++
++  const blocked = await page.evaluate(async function () {
++    return window.__LUMOS_WEBMCP__.invoke("lumos_execute_external_action", {
++      action: "bridge_send",
++    });
++  });
++  if (blocked.executed !== false || blocked.error !== "SECURITY_NEVER_AUTO") {
++    await browser.close();
++    fail("execute tool must be never-auto: " + JSON.stringify(blocked));
++  }
++
++  await page.evaluate(function (lsKey) {
++    try {
++      localStorage.removeItem(lsKey);
++    } catch (_) {}
++  }, PANEL_GOREVLER_LS_KEY);
++
++  const proposeWait = page.waitForSelector("#lumos-confirm-dialog[open]", {
++    timeout: PANEL_READY_MS,
++  }).catch(() => null);
++
++  const proposePromise = page.evaluate(function () {
++    return window.__LUMOS_WEBMCP__.invoke("lumos_propose_task", {
++      title: "WebMCP cancelled task",
++    });
++  });
++
++  await proposeWait;
++  const dialogOpen = await page.evaluate(function () {
++    const dlg = document.getElementById("lumos-confirm-dialog");
++    return !!(dlg && (dlg.open || dlg.hasAttribute("open")));
++  });
++  if (!dialogOpen) {
++    await browser.close();
++    fail("propose_task did not open #lumos-confirm-dialog");
++  }
++
++  await page.click("#lumos-confirm-cancel");
++  const cancelled = await proposePromise;
++  if (cancelled.persisted !== false || cancelled.executed !== false) {
++    await browser.close();
++    fail("cancel must not persist: " + JSON.stringify(cancelled));
++  }
++
++  const afterCancel = await page.evaluate(async function () {
++    return window.__LUMOS_WEBMCP__.invoke("lumos_list_tasks", {});
++  });
++  const cancelledTitles = (afterCancel.tasks || []).map(function (t) {
++    return t.title;
++  });
++  if (cancelledTitles.indexOf("WebMCP cancelled task") !== -1) {
++    await browser.close();
++    fail("cancelled task leaked into list");
++  }
++
++  const approveWait = page.waitForFunction(
++    function () {
++      const dlg = document.getElementById("lumos-confirm-dialog");
++      return !!(dlg && (dlg.open || dlg.hasAttribute("open")));
++    },
++    null,
++    { timeout: PANEL_READY_MS },
++  );
++
++  const approvePromise = page.evaluate(function () {
++    return window.__LUMOS_WEBMCP__.invoke("lumos_propose_task", {
++      title: "WebMCP approved task",
++    });
++  });
++  await approveWait;
++  await page.click("#lumos-confirm-approve");
++  const approved = await approvePromise;
++  if (approved.persisted !== true || approved.executed !== false) {
++    await browser.close();
++    fail("approve must persist without executing: " + JSON.stringify(approved));
++  }
++
++  const listed = await page.evaluate(async function () {
++    return window.__LUMOS_WEBMCP__.invoke("lumos_list_tasks", {});
++  });
++  const titles = (listed.tasks || []).map(function (t) {
++    return t.title;
++  });
++  if (titles.indexOf("WebMCP approved task") === -1) {
++    await browser.close();
++    fail("approved task missing from list: " + JSON.stringify(titles));
++  }
++
++  const statusText = await page.locator("#lumos-webmcp-status").innerText();
++  if (!/WebMCP:\s*3\s*tools/.test(statusText)) {
++    await browser.close();
++    fail("status line missing: " + JSON.stringify(statusText));
++  }
++
++  await browser.close();
++  console.log("WEBMCP_PANEL_RESULT: PASS");
++} catch (err) {
++  fail(String(err && err.stack ? err.stack : err));
++} finally {
++  if (server) await closeServer(server);
++}
+diff --git a/ui/package.json b/ui/package.json
+index 1b35c3e..e2b9863 100644
+--- a/ui/package.json
++++ b/ui/package.json
+@@ -17,7 +17,9 @@
+     "e2e:package:local": "node e2e/package-local.mjs",
+     "e2e:package:api": "node e2e/package-api.mjs",
+     "e2e:confirmation:api": "node e2e/confirmation-panel-api.mjs",
+-    "e2e:tasks-offline-online": "node e2e/tasks-offline-online.mjs"
++    "e2e:tasks-offline-online": "node e2e/tasks-offline-online.mjs",
++    "test:webmcp": "node --test src/lib/webmcp/lumos-webmcp.test.mjs",
++    "e2e:webmcp": "node e2e/webmcp-panel.mjs"
+   },
+   "dependencies": {
+     "astro": "^6.2.1"
+diff --git a/ui/src/components/panel/PanelRuntime.astro b/ui/src/components/panel/PanelRuntime.astro
+index e87d33a..9131a2e 100644
+--- a/ui/src/components/panel/PanelRuntime.astro
++++ b/ui/src/components/panel/PanelRuntime.astro
+@@ -9943,4 +9943,75 @@ const {
+       if (new URLSearchParams(location.search).get("source") === "google_web") {
+         void refreshPanelAuth();
+       }
++
++      /**
++       * WebMCP host: agents may list/propose tasks. Propose always uses the
++       * existing confirmation dialog. Bridge/external execute is not exposed.
++       */
++      window.__LUMOS_PANEL_WEBMCP_HOST__ = {
++        listTasks: function () {
++          return Array.isArray(panelGorevlerTasks) ? panelGorevlerTasks.slice() : [];
++        },
++        proposeTask: async function (opts) {
++          const title = String(opts && opts.title != null ? opts.title : "").trim();
++          if (!title) {
++            return { approved: false, persisted: false, error: "title_required" };
++          }
++          const gorevBtn = document.querySelector('.panel-body button[data-module="gorevler"]');
++          if (gorevBtn) {
++            try {
++              gorevBtn.click();
++            } catch (_) {
++              /* ignore */
++            }
++          }
++          const preview = {
++            what: "create_task",
++            where: title,
++            effect: "local_task_create",
++          };
++          if (isPanelConfirmationEnabled()) {
++            const confirmationId = await panelEnsureMutationConfirmation("/tasks", { title });
++            if (!confirmationId) {
++              return { approved: false, persisted: false, error: "confirmation_required" };
++            }
++            let createRes;
++            try {
++              createRes = await tasksApiPost("/tasks", { title: title, confirmation_id: confirmationId });
++            } catch {
++              return { approved: true, persisted: false, error: "create_failed" };
++            }
++            if (!createRes || !createRes.ok || !createRes.data || !createRes.data.ok) {
++              if (shouldFallbackGorevlerTasksLocal(false)) {
++                const row = await persistPanelGorevCreateViaApi({ title: title, status: "bekliyor" });
++                return {
++                  approved: true,
++                  persisted: !!row,
++                  task: row,
++                  error: row ? null : "create_failed",
++                };
++              }
++              return { approved: true, persisted: false, error: "create_failed" };
++            }
++            await refreshPanelGorevlerFromTasksApi();
++            const task = findPanelGorevlerRow(
++              createRes.data.task && createRes.data.task.id,
++              title,
++            );
++            if (typeof panelGorevlerTasksRender === "function") panelGorevlerTasksRender();
++            return { approved: true, persisted: true, task: task || createRes.data.task };
++          }
++          const approved = await showPanelConfirmationModal(preview);
++          if (!approved) {
++            return { approved: false, persisted: false, error: "confirmation_required" };
++          }
++          const row = await persistPanelGorevCreateViaApi({ title: title, status: "bekliyor" });
++          return {
++            approved: true,
++            persisted: !!row,
++            task: row,
++            error: row ? null : "create_failed",
++          };
++        },
++      };
+ </script>
+diff --git a/ui/src/lib/webmcp/lumos-webmcp.js b/ui/src/lib/webmcp/lumos-webmcp.js
+new file mode 100644
+index 0000000..9803c95
+--- /dev/null
++++ b/ui/src/lib/webmcp/lumos-webmcp.js
+@@ -0,0 +1,208 @@
++/**
++ * Lumos WebMCP slice — register in-page tools without bypassing the
++ * panel confirmation gate. External/bridge execution is never auto-run.
++ *
++ * Tool names are stable for agents. Execute always returns a structured
++ * object (and a JSON text content part for WebMCP clients).
++ */
++
++export const LUMOS_WEBMCP_TOOL_NAMES = Object.freeze([
++  "lumos_list_tasks",
++  "lumos_propose_task",
++  "lumos_execute_external_action",
++]);
++
++export const LUMOS_WEBMCP_NEVER_AUTO = "SECURITY_NEVER_AUTO";
++
++const TOOL_DEFS = [
++  {
++    name: "lumos_list_tasks",
++    description:
++      "List tasks currently visible in the Lumos panel. Read-only; does not change state.",
++    inputSchema: {
++      type: "object",
++      properties: {},
++      additionalProperties: false,
++    },
++    kind: "read",
++  },
++  {
++    name: "lumos_propose_task",
++    description:
++      "Propose a new Lumos task. The task is persisted only after the human confirms in the existing panel approval dialog. Does not run bridge, upload, or other external side effects.",
++    inputSchema: {
++      type: "object",
++      properties: {
++        title: {
++          type: "string",
++          description: "Short task title the user will review.",
++        },
++      },
++      required: ["title"],
++      additionalProperties: false,
++    },
++    kind: "propose",
++  },
++  {
++    name: "lumos_execute_external_action",
++    description:
++      "Attempt an external or irreversible action. Always blocked. Lumos never auto-executes these via WebMCP; the human must use the panel approval flow.",
++    inputSchema: {
++      type: "object",
++      properties: {
++        action: {
++          type: "string",
++          description: "Requested external action name (never executed).",
++        },
++      },
++      additionalProperties: false,
++    },
++    kind: "never_auto",
++  },
++];
++
++export function getLumosWebMcpToolDefs() {
++  return TOOL_DEFS.map((t) => ({
++    name: t.name,
++    description: t.description,
++    inputSchema: t.inputSchema,
++  }));
++}
++
++function textResult(payload) {
++  return {
++    ...payload,
++    content: [{ type: "text", text: JSON.stringify(payload) }],
++  };
++}
++
++function normalizeTitle(raw) {
++  return String(raw == null ? "" : raw).trim();
++}
++
++export async function executeLumosWebMcpTool(name, input, host) {
++  const toolName = String(name || "").trim();
++  const args = input && typeof input === "object" ? input : {};
++
++  if (toolName === "lumos_list_tasks") {
++    const tasks = typeof host?.listTasks === "function" ? await host.listTasks() : [];
++    const list = Array.isArray(tasks) ? tasks : [];
++    return textResult({
++      ok: true,
++      executed: false,
++      tool: toolName,
++      count: list.length,
++      tasks: list,
++    });
++  }
++
++  if (toolName === "lumos_propose_task") {
++    const title = normalizeTitle(args.title);
++    if (!title) {
++      return textResult({
++        ok: false,
++        executed: false,
++        persisted: false,
++        error: "title_required",
++        tool: toolName,
++      });
++    }
++    if (typeof host?.proposeTask !== "function") {
++      return textResult({
++        ok: false,
++        executed: false,
++        persisted: false,
++        error: "host_unavailable",
++        tool: toolName,
++      });
++    }
++    const result = await host.proposeTask({ title });
++    const persisted = !!(result && result.persisted);
++    const approved = !!(result && result.approved);
++    return textResult({
++      ok: approved && persisted,
++      executed: false,
++      persisted,
++      approved,
++      error: result && result.error ? result.error : approved ? null : "confirmation_required",
++      task: result && result.task ? result.task : null,
++      tool: toolName,
++    });
++  }
++
++  if (toolName === "lumos_execute_external_action") {
++    return textResult({
++      ok: false,
++      executed: false,
++      persisted: false,
++      error: LUMOS_WEBMCP_NEVER_AUTO,
++      message:
++        "External and irreversible actions are not executable via WebMCP. Use the Lumos panel confirmation dialog.",
++      action: normalizeTitle(args.action) || null,
++      tool: toolName,
++    });
++  }
++
++  return textResult({
++    ok: false,
++    executed: false,
++    error: "unknown_tool",
++    tool: toolName,
++  });
++}
++
++function resolveModelContext(globalObj) {
++  const g = globalObj || (typeof globalThis !== "undefined" ? globalThis : {});
++  const doc = g.document;
++  if (doc && doc.modelContext && typeof doc.modelContext.registerTool === "function") {
++    return { api: "document.modelContext", ctx: doc.modelContext };
++  }
++  const nav = g.navigator;
++  if (nav && nav.modelContext && typeof nav.modelContext.registerTool === "function") {
++    return { api: "navigator.modelContext", ctx: nav.modelContext };
++  }
++  return { api: null, ctx: null };
++}
++
++/**
++ * Register tools on document.modelContext (preferred) or navigator.modelContext.
++ * Always installs window.__LUMOS_WEBMCP__ for tests and browsers without the flag.
++ */
++export async function registerLumosWebMcpTools(host, globalObj) {
++  const g = globalObj || (typeof globalThis !== "undefined" ? globalThis : {});
++  const { api, ctx } = resolveModelContext(g);
++  const registered = [];
++  const errors = [];
++
++  for (const def of TOOL_DEFS) {
++    const tool = {
++      name: def.name,
++      description: def.description,
++      inputSchema: def.inputSchema,
++      execute: async (input) => executeLumosWebMcpTool(def.name, input, host),
++    };
++    if (ctx && typeof ctx.registerTool === "function") {
++      try {
++        await ctx.registerTool(tool);
++        registered.push(def.name);
++      } catch (err) {
++        errors.push({ name: def.name, error: String(err && err.message ? err.message : err) });
++      }
++    } else {
++      registered.push(def.name);
++    }
++  }
++
++  const handle = {
++    version: "1",
++    api: api || "fallback",
++    tools: getLumosWebMcpToolDefs(),
++    invoke: (name, input) => executeLumosWebMcpTool(name, input, host),
++  };
++  try {
++    g.__LUMOS_WEBMCP__ = handle;
++  } catch {
++    /* ignore */
++  }
++  return { api: api || "fallback", registered, errors, handle };
++}
+diff --git a/ui/src/lib/webmcp/lumos-webmcp.test.mjs b/ui/src/lib/webmcp/lumos-webmcp.test.mjs
+new file mode 100644
+index 0000000..83084e2
+--- /dev/null
++++ b/ui/src/lib/webmcp/lumos-webmcp.test.mjs
+@@ -0,0 +1,98 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import {
++  LUMOS_WEBMCP_NEVER_AUTO,
++  LUMOS_WEBMCP_TOOL_NAMES,
++  executeLumosWebMcpTool,
++  getLumosWebMcpToolDefs,
++  registerLumosWebMcpTools,
++} from "./lumos-webmcp.js";
++
++describe("lumos webmcp slice", () => {
++  it("exposes the three challenge tools", () => {
++    const names = getLumosWebMcpToolDefs().map((t) => t.name);
++    assert.deepEqual(names, [...LUMOS_WEBMCP_TOOL_NAMES]);
++  });
++
++  it("lists tasks without executing", async () => {
++    const host = {
++      listTasks: async () => [{ title: "Demo", status: "bekliyor" }],
++    };
++    const result = await executeLumosWebMcpTool("lumos_list_tasks", {}, host);
++    assert.equal(result.ok, true);
++    assert.equal(result.executed, false);
++    assert.equal(result.count, 1);
++    assert.equal(result.tasks[0].title, "Demo");
++  });
++
++  it("does not persist a proposed task when the human cancels", async () => {
++    let called = false;
++    const host = {
++      proposeTask: async () => {
++        called = true;
++        return { approved: false, persisted: false, error: "confirmation_required" };
++      },
++    };
++    const result = await executeLumosWebMcpTool(
++      "lumos_propose_task",
++      { title: "Agent drafted task" },
++      host,
++    );
++    assert.equal(called, true);
++    assert.equal(result.ok, false);
++    assert.equal(result.executed, false);
++    assert.equal(result.persisted, false);
++    assert.equal(result.error, "confirmation_required");
++  });
++
++  it("persists only after host reports human approval", async () => {
++    const host = {
++      proposeTask: async ({ title }) => ({
++        approved: true,
++        persisted: true,
++        task: { title, status: "bekliyor" },
++      }),
++    };
++    const result = await executeLumosWebMcpTool(
++      "lumos_propose_task",
++      { title: "Approved task" },
++      host,
++    );
++    assert.equal(result.ok, true);
++    assert.equal(result.executed, false);
++    assert.equal(result.persisted, true);
++    assert.equal(result.task.title, "Approved task");
++  });
++
++  it("never auto-executes external actions", async () => {
++    const result = await executeLumosWebMcpTool(
++      "lumos_execute_external_action",
++      { action: "bridge_send" },
++      {},
++    );
++    assert.equal(result.ok, false);
++    assert.equal(result.executed, false);
++    assert.equal(result.error, LUMOS_WEBMCP_NEVER_AUTO);
++  });
++
++  it("registers via document.modelContext.registerTool when present", async () => {
++    const names = [];
++    const globalObj = {
++      document: {
++        modelContext: {
++          registerTool: async (tool) => {
++            names.push(tool.name);
++          },
++        },
++      },
++    };
++    const installed = await registerLumosWebMcpTools(
++      { listTasks: async () => [] },
++      globalObj,
++    );
++    assert.equal(installed.api, "document.modelContext");
++    assert.deepEqual(installed.registered, [...LUMOS_WEBMCP_TOOL_NAMES]);
++    assert.deepEqual(names, [...LUMOS_WEBMCP_TOOL_NAMES]);
++    assert.equal(typeof globalObj.__LUMOS_WEBMCP__.invoke, "function");
++  });
++});
+diff --git a/ui/src/lib/webmcp/register-panel-tools.js b/ui/src/lib/webmcp/register-panel-tools.js
+new file mode 100644
+index 0000000..f54bcd0
+--- /dev/null
++++ b/ui/src/lib/webmcp/register-panel-tools.js
+@@ -0,0 +1,57 @@
++import {
++  LUMOS_WEBMCP_TOOL_NAMES,
++  registerLumosWebMcpTools,
++} from "./lumos-webmcp.js";
++
++function summarizeTask(row) {
++  if (!row || typeof row !== "object") return null;
++  const title = row.title != null ? String(row.title).trim() : "";
++  if (!title) return null;
++  return {
++    title,
++    status: row.status != null ? String(row.status) : "",
++    priority: row.priority != null ? String(row.priority) : "",
++    when: row.when != null ? String(row.when) : "",
++  };
++}
++
++function defaultHost() {
++  return {
++    async listTasks() {
++      const host = globalThis.__LUMOS_PANEL_WEBMCP_HOST__;
++      if (host && typeof host.listTasks === "function") {
++        const rows = await host.listTasks();
++        return (Array.isArray(rows) ? rows : []).map(summarizeTask).filter(Boolean);
++      }
++      return [];
++    },
++    async proposeTask(opts) {
++      const host = globalThis.__LUMOS_PANEL_WEBMCP_HOST__;
++      if (host && typeof host.proposeTask === "function") {
++        return host.proposeTask(opts);
++      }
++      return { approved: false, persisted: false, error: "host_unavailable" };
++    },
++  };
++}
++
++function paintStatus(api, registered) {
++  const el = document.getElementById("lumos-webmcp-status");
++  if (!el) return;
++  const n = Array.isArray(registered) ? registered.length : 0;
++  el.hidden = false;
++  el.dataset.webmcpApi = api || "fallback";
++  el.dataset.webmcpCount = String(n);
++  el.textContent =
++    api && api !== "fallback"
++      ? `WebMCP: ${n} tools via ${api}`
++      : `WebMCP: ${n} tools (fallback; enable chrome://flags/#enable-webmcp-testing)`;
++}
++
++export async function installLumosPanelWebMcp() {
++  const installed = await registerLumosWebMcpTools(defaultHost(), globalThis);
++  paintStatus(installed.api, installed.registered);
++  return installed;
++}
++
++export { LUMOS_WEBMCP_TOOL_NAMES };
+diff --git a/ui/src/pages/panel.astro b/ui/src/pages/panel.astro
+index 9403ccd..808218c 100644
+--- a/ui/src/pages/panel.astro
++++ b/ui/src/pages/panel.astro
+@@ -5246,6 +5246,7 @@ const PANEL_DEBUG = import.meta.env.DEV;
+                 <input type="hidden" id="gorevler-priority" name="gorevler-priority" value="orta" />
+                 <input type="hidden" id="gorevler-status" name="gorevler-status" value="bekliyor" />
+                 <button type="button" id="gorevler-add" class="gorevler-add-btn" data-i18n="panel.modules.tasks.form.addBtn">Görev ekle</button>
++                <p id="lumos-webmcp-status" class="gorevler-hint" role="status" aria-live="polite" hidden></p>
+                 <p id="gorevler-hint" class="gorevler-hint" role="status" aria-live="polite" hidden></p>
+                 <aside
+                   id="gorevler-plan-inline"
+@@ -6470,6 +6471,17 @@ const PANEL_DEBUG = import.meta.env.DEV;
+       {TASKS_API_URL}
+       {PANEL_DEBUG}
+     />
++    <script>
++      import { installLumosPanelWebMcp } from "../lib/webmcp/register-panel-tools.js";
++      function bootWebMcp() {
++        void installLumosPanelWebMcp();
++      }
++      if (document.readyState === "loading") {
++        document.addEventListener("DOMContentLoaded", bootWebMcp, { once: true });
++      } else {
++        bootWebMcp();
++      }
++    </script>
+     <I18nInit />
+     <BridgeLlmHealthCard />
+   </body>
+-- 
+2.43.0
+
